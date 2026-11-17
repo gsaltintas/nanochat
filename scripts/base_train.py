@@ -85,6 +85,8 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 parser.add_argument("--tokenizer-path", type=str, default="", help="HF tokenizer.json (dir or file); empty = nanochat's own tokenizer")
 parser.add_argument("--mixture-manifest", type=str, default="", help="manifest.json from build_mixture.py; enables the mixture dataloader")
 parser.add_argument("--tiers", type=str, default="", help="repetition tier per language, e.g. rus_Cyrl=1,vie_Latn=4 (default 1)")
+parser.add_argument("--init-weights", type=str, default="", help="model_*.pt-style state dict to start from (e.g. the resized checkpoint of a vocabulary-curriculum stage); ignored when resuming")
+parser.add_argument("--fixed-steps", type=int, default=0, help="mixture mode: train exactly this many steps, with the LR/momentum/weight-decay schedules driven by step progress instead of byte progress (vocabulary curriculum: every stage has the same compute). Needs --total-batch-size")
 parser.add_argument("--stochastic-p", type=float, default=0.0, help="StochasTok expansion proportion (0 = canonical tokenization)")
 parser.add_argument("--stochastic-langs", type=str, default="", help="comma-separated languages that get stochastic tokenization (default: all but eng_Latn)")
 parser.add_argument("--stochastic-from-epoch", type=int, default=1, help="first epoch (per language) on which stochastic tokenization applies")
@@ -139,8 +141,8 @@ else:
 # -----------------------------------------------------------------------------
 # Tokenizer will be useful for evaluation and also we need the vocab size to init the model
 if args.tokenizer_path:
-    from nanochat.hf_tokenizer import HFTokenizer
-    tokenizer = HFTokenizer(args.tokenizer_path)
+    from nanochat.curriculum_vocab import load_tokenizer  # curriculum vocab dir, else HF tokenizer.json
+    tokenizer = load_tokenizer(args.tokenizer_path)
     token_bytes = tokenizer.token_bytes(device=device)
 else:
     tokenizer = get_tokenizer()
@@ -235,6 +237,11 @@ if resuming:
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
+elif args.init_weights:
+    print0(f"Initializing weights from {args.init_weights}")
+    _sd = torch.load(args.init_weights, map_location=device)
+    model.load_state_dict({k.removeprefix("_orig_mod."): v for k, v in _sd.items()}, strict=True, assign=True)
+    del _sd
 
 # -----------------------------------------------------------------------------
 # FP8 training initialization and management (this has to be done before torch.compile)
@@ -341,6 +348,9 @@ def get_scaling_params(m):
     scaling_params = params_counts['transformer_matrices'] + params_counts['lm_head']
     return scaling_params
 num_scaling_params = get_scaling_params(model)
+if args.fixed_steps > 0:
+    assert use_mixture and args.total_batch_size > 0, "--fixed-steps needs the mixture loader and an explicit --total-batch-size"
+    mixture_target_tokens = args.fixed_steps * args.total_batch_size
 target_tokens = mixture_target_tokens if use_mixture else int(args.target_param_data_ratio * num_scaling_params) # optimal tokens for the model we are about to train
 
 # Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
@@ -456,6 +466,8 @@ if resuming and use_mixture:  # schedules depend on progress, so restore it befo
     if is_ddp_initialized():
         dist.all_reduce(_b, op=dist.ReduceOp.SUM)
     byte_frac = _b.item() / byte_budget
+    if args.fixed_steps > 0:
+        byte_frac = args.resume_from_step / args.fixed_steps
     print0(f"Resumed at step {args.resume_from_step}: {byte_frac*100:.1f}% of the byte budget already consumed")
 max_iterations = int(1.3 * num_iterations) + 10
 
@@ -561,6 +573,15 @@ while True:
             val_bpb = sum(held) / len(held)  # macro average over languages
             print0(f"Step {step:05d} | " + " | ".join(f"{k}: {v:.4f}" for k, v in sorted(lang_bpb.items())))
             wandb_run.log({"step": step, **{f"lang/{k}": v for k, v in lang_bpb.items()}})
+            if last_step and master_process:  # machine-readable end-of-run result (also marks a finished stage)
+                _bytes = sum(dataloader_state_dict["bytes_consumed"].values())
+                _tmp = os.path.join(checkpoint_dir, "eval_final.json.tmp")
+                os.makedirs(checkpoint_dir, exist_ok=True)
+                with open(_tmp, "w") as _f:
+                    json.dump({"step": step, "vocab_size": vocab_size, "depth": args.depth, "val_bpb_macro": sum(held) / len(held),
+                               "lang_bpb": lang_bpb, "bytes_consumed_rank0": _bytes, "total_batch_size": total_batch_size,
+                               "tokens_per_byte": {l: lang_evaluator.tpb[(l, "heldout")] for l in lang_names}}, _f, indent=1)
+                os.replace(_tmp, os.path.join(checkpoint_dir, "eval_final.json"))
         else:
             val_loader = build_val_loader()
             eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
@@ -704,6 +725,8 @@ while True:
         if is_ddp_initialized():
             dist.all_reduce(bytes_t, op=dist.ReduceOp.SUM)
         byte_frac = bytes_t.item() / byte_budget
+        if args.fixed_steps > 0:
+            byte_frac = (step + 1) / args.fixed_steps  # schedules and the stop condition follow step progress
     synchronize()
     t1 = time.time()
     dt = t1 - t0

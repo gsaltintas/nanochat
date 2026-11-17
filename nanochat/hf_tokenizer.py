@@ -24,12 +24,14 @@ def _gpt2_byte_decoder():
 
 
 class HFTokenizer:
-    def __init__(self, path, bos_token="<s>"):
+    def __init__(self, path, bos_token=None):
         path = os.path.join(path, "tokenizer.json") if os.path.isdir(path) else path
         self.path = path
         self.tok = Tokenizer.from_file(path)
         with open(path) as f:
             self.spec = json.load(f)
+        if bos_token is None:
+            bos_token = "<s>" if self.tok.token_to_id("<s>") is not None else "<|bos|>"
         self.bos_token = bos_token
         self.bos_token_id = self.tok.token_to_id(bos_token)
         assert self.bos_token_id is not None, f"{bos_token} not in tokenizer vocab"
