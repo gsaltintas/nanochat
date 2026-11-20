@@ -7,8 +7,9 @@ Given a trained model f and text encoded with the current vocabulary V_k:
   2. a token sequence s_a..s_b is *mergeable* if every token after the first has e[j] < eps and e[j] < e[j-1]
      (monotonically decreasing, below the threshold). Maximal runs give the candidate spans (never across <|bos|>);
   3. the most frequent not-yet-present spans (by bytes) become new tokens, up to the requested vocabulary size;
-  4. default pair_mean mode uses binary candidates and the arithmetic mean of the two constituent rows for
-     input, output, and value embeddings, without rescaling. Optional hidden mode uses eq. (1): W_E[new] = h_b^(L)
+  4. default span_mean mode uses arbitrary-arity spans and the arithmetic mean of constituent rows for
+     input, output, and value embeddings, without rescaling or an artificial byte cap. The legacy pair_mean
+     mode uses binary merges. Optional hidden mode uses eq. (1): W_E[new] = h_b^(L)
      (final hidden state at the last token of the span,
      averaged over occurrences, rescaled to the typical embedding norm) and  W_L[new] = W_L[v_b]  (head row of the
      last token). nanochat's per-layer value embeddings, which are also indexed by token id, copy the row of v_b.
@@ -59,7 +60,7 @@ def sample_windows(tokenizer, manifest, tiers, n_bytes, T, seed, B=16):
     return torch.cat(out)
 
 
-def find_spans(ent, ids, tok_len, eps, max_bytes):
+def find_spans(ent, ids, tok_len, eps, max_bytes, include_last=False):
     """
     Mergeable spans in one batch.  ent, ids: (B, T+1) numpy; ent[:, j] is the entropy of the prediction of ids[:, j]
     (ent[:, 0] unused).  Returns a list of (row, a, b) with b the last token of the span (b <= T-1: its hidden state
@@ -70,7 +71,8 @@ def find_spans(ent, ids, tok_len, eps, max_bytes):
     cont = (ent < eps) & (ent < prev) & (ids != BOS_ID)
     cont[:, 1:] &= ids[:, :-1] != BOS_ID  # a span never starts on <|bos|>
     cont[:, 0] = False
-    cont[:, T1 - 1] = False  # no hidden state at the last window position
+    if not include_last:
+        cont[:, T1 - 1] = False  # hidden-state initialization needs an input position
     flat = cont.reshape(-1).astype(np.int8)
     d = np.diff(np.concatenate([[0], flat, [0]]))
     starts, ends = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]  # runs [start, end) of cont
@@ -79,7 +81,7 @@ def find_spans(ent, ids, tok_len, eps, max_bytes):
         row, a = divmod(r0 - 1, T1)
         b = a + (r1 - r0)
         cum = np.cumsum(tok_len[ids[row, a:b + 1]])
-        n = int(np.searchsorted(cum, max_bytes, side="right"))  # tokens that fit
+        n = int(np.searchsorted(cum, max_bytes, side="right")) if max_bytes else len(cum)
         if n >= 2:
             spans.append((row, a, a + n - 1))
     return spans
@@ -112,22 +114,44 @@ def find_pairs(ent, ids, tok_len, eps, max_bytes):
     """Adjacent pairs satisfying the entropy rule, without crossing BOS or the byte cap."""
     valid = ((ent[:, 1:-1] < eps) & (ent[:, 1:-1] < ent[:, :-2])
              & (ids[:, 1:-1] != BOS_ID) & (ids[:, :-2] != BOS_ID)
-             & (tok_len[ids[:, 1:-1]] + tok_len[ids[:, :-2]] <= max_bytes))
+             & ((tok_len[ids[:, 1:-1]] + tok_len[ids[:, :-2]] <= max_bytes) if max_bytes else True))
     rows, starts = np.nonzero(valid)
     return [(int(r), int(a), int(a + 1)) for r, a in zip(rows, starts)]
 
 
+def pack_constituents(sequences, device="cpu"):
+    """Pack variable-arity source token ids; -1 denotes padding, not a token."""
+    width = max((len(s) for s in sequences), default=0)
+    out = torch.full((len(sequences), width), -1, dtype=torch.long, device=device)
+    for i, seq in enumerate(sequences):
+        out[i, :len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+    return out
+
+
+def mean_source_rows(weights, sources):
+    if sources.ndim == 1:
+        return weights[sources]
+    valid = sources >= 0
+    owners = torch.arange(len(sources), device=sources.device).unsqueeze(1).expand_as(sources)[valid]
+    means = torch.zeros(len(sources), weights.shape[1], device=weights.device, dtype=torch.float32)
+    # Gather only real constituents, rather than K * max_span_length * width values.
+    means.index_add_(0, owners, weights[sources[valid]].float())
+    return means / valid.sum(1).clamp_min(1).unsqueeze(-1)
+
+
 @torch.no_grad()
 def expand(model, tokenizer, windows, target_size, stage, eps=0.3, min_count=5, max_bytes=None, B=4,
-           emb_occurrences=64, device="cuda", log=print, embedding_init="pair_mean"):
-    """Return tokenizer, stats, and (input_rows, source_ids): pairs for pair_mean, last ids for hidden."""
+           emb_occurrences=64, device="cuda", log=print, embedding_init="span_mean"):
+    """Return tokenizer, stats, and (input_rows, source_ids): padded spans for means, last ids for hidden."""
     max_bytes = max_bytes or tokenizer.max_token_bytes
     tok_len = np.array([len(t) for t in tokenizer.tokens], dtype=np.int64)
     want = target_size - tokenizer.get_vocab_size()
     assert want > 0, (target_size, tokenizer.get_vocab_size())
-    if embedding_init not in ("pair_mean", "hidden"):
+    if embedding_init not in ("pair_mean", "span_mean", "hidden"):
         raise ValueError(f"unknown embedding initialization: {embedding_init}")
     span_finder = find_pairs if embedding_init == "pair_mean" else find_spans
+    if embedding_init == "span_mean":
+        span_finder = lambda ent, ids, lengths, eps, limit: find_spans(ent, ids, lengths, eps, limit, include_last=True)
 
     # pass 1: count candidate spans (keyed by their token-id sequence)
     counts, n_tok, n_run, ent_sum = Counter(), 0, 0, 0.0
@@ -167,13 +191,14 @@ def expand(model, tokenizer, windows, target_size, stage, eps=0.3, min_count=5, 
             key2cand[k] = cand_of[bts]
     last_ids = torch.tensor([last_of[b][1] for b in new_bytes], dtype=torch.long)
 
-    if embedding_init == "pair_mean":
+    if embedding_init in ("pair_mean", "span_mean"):
         weights = model.transformer.wte.weight.detach()
-        pairs = torch.tensor([constituents[b] for b in new_bytes], dtype=torch.long, device=weights.device).reshape(-1, 2)
-        means = weights[pairs].float().mean(dim=1).cpu()
+        sequences = [constituents[b] for b in new_bytes]
+        pairs = pack_constituents(sequences, device=weights.device)
+        means = mean_source_rows(weights, pairs).cpu()
         stats = {"tokens": n_tok, "mean_entropy_nats": ent_sum / n_tok, "spans": n_run,
                  "candidates": len(ranked), "added": len(new_bytes), "eps": eps,
-                 "embedding_init": embedding_init, "constituent_ids": pairs.cpu().tolist(),
+                 "embedding_init": embedding_init, "constituent_ids": sequences,
                  "min_added_count": chosen[-1][0] if chosen else 0,
                  "median_new_len_bytes": float(np.median([len(b) for b in new_bytes])) if new_bytes else 0.0}
         return new_tok, stats, (means, pairs.cpu())
@@ -208,7 +233,7 @@ def expand(model, tokenizer, windows, target_size, stage, eps=0.3, min_count=5, 
 
 
 def resize_state_dict(sd, old_vocab, new_vocab, new_rows, normalize_embeddings=False):
-    """Append token-indexed rows; pair sources average rows, scalar sources copy the last token."""
+    """Append token-indexed rows; span sources average rows, scalar sources copy the last token."""
     h_mean, last_ids = new_rows
     K = new_vocab - old_vocab
     assert h_mean.shape[0] == K == last_ids.shape[0]
@@ -224,8 +249,7 @@ def resize_state_dict(sd, old_vocab, new_vocab, new_rows, normalize_embeddings=F
 
     wte = sd["transformer.wte.weight"]
     def source_rows(weight):
-        rows = weight[last_ids]
-        return rows.float().mean(dim=1) if last_ids.ndim == 2 else rows
+        return mean_source_rows(weight, last_ids)
 
     ref = wte[:old_vocab].float().norm(dim=1).mean()
     h = h_mean.clone()

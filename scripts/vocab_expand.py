@@ -32,9 +32,9 @@ p.add_argument("--manifest", required=True)
 p.add_argument("--tiers", default="")
 p.add_argument("--eps", type=float, default=0.3, help="entropy threshold in nats (paper: 0.3)")
 p.add_argument("--min-count", type=int, default=5, help="minimum occurrences of a span in the sample")
-p.add_argument("--embedding-init", choices=["pair_mean", "hidden"], default="pair_mean",
-               help="pair_mean: binary merges with mean embeddings; hidden: paper-style maximal spans")
-p.add_argument("--max-token-bytes", type=int, default=32)
+p.add_argument("--embedding-init", choices=["pair_mean", "span_mean", "hidden"], default="span_mean",
+               help="span_mean: arbitrary-arity spans with mean embeddings; pair_mean: legacy binary pilot; hidden: paper initialization")
+p.add_argument("--max-token-bytes", type=int, default=0, help="0 = no artificial byte-length limit")
 p.add_argument("--sample-mb", type=float, default=16.0, help="MB of text to run the model over")
 p.add_argument("--window", type=int, default=2048)
 p.add_argument("--batch", type=int, default=4, help="windows per forward (the logits are B x T x V floats)")

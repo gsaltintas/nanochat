@@ -86,6 +86,14 @@ parser.add_argument("--tokenizer-path", type=str, default="", help="HF tokenizer
 parser.add_argument("--mixture-manifest", type=str, default="", help="manifest.json from build_mixture.py; enables the mixture dataloader")
 parser.add_argument("--tiers", type=str, default="", help="repetition tier per language, e.g. rus_Cyrl=1,vie_Latn=4 (default 1)")
 parser.add_argument("--init-weights", type=str, default="", help="model_*.pt-style state dict to start from (e.g. the resized checkpoint of a vocabulary-curriculum stage); ignored when resuming")
+parser.add_argument("--init-optimizer", default="", help="single-rank optimizer state from a previous curriculum stage")
+parser.add_argument("--init-optimizer-vocab", type=int, default=0, help="vocabulary size before the optimizer transfer")
+parser.add_argument("--initial-state-out", default="", help="save untrained weights for paired trunk initialization")
+parser.add_argument("--init-trunk", default="", help="initialize non-token-indexed parameters from untrained paired weights")
+parser.add_argument("--effective-weight-decay", type=float, default=-1, help="explicit Muon decay, bypassing token-horizon scaling")
+parser.add_argument("--schedule-total-bytes", type=float, default=0, help="use byte-normalized LR/momentum/decay; 0 keeps existing schedules")
+parser.add_argument("--schedule-byte-offset", type=float, default=0, help="bytes in completed stages for a continuous global schedule")
+parser.add_argument("--schedule-warmup-fraction", type=float, default=0.05)
 parser.add_argument("--fixed-steps", type=int, default=0, help="mixture mode: train exactly this many steps, with the LR/momentum/weight-decay schedules driven by step progress instead of byte progress (vocabulary curriculum: every stage has the same compute). Needs --total-batch-size")
 parser.add_argument("--stochastic-p", type=float, default=0.0, help="StochasTok expansion proportion (0 = canonical tokenization)")
 parser.add_argument("--stochastic-langs", type=str, default="", help="comma-separated languages that get stochastic tokenization (default: all but eng_Latn)")
@@ -232,6 +240,17 @@ if args.auto_resume and args.resume_from_step == -1:
     else:
         print0("Auto-resume: no complete checkpoint yet, starting from scratch")
 resuming = args.resume_from_step != -1
+if not resuming and args.init_trunk and not args.init_weights:
+    _trunk = torch.load(args.init_trunk, map_location=device)
+    _current = model.state_dict()
+    for _key in _current:
+        if _key not in ("transformer.wte.weight", "lm_head.weight") and not _key.startswith("value_embeds."):
+            _current[_key] = _trunk[_key]
+    model.load_state_dict(_current, strict=True)
+    del _trunk, _current
+if not resuming and args.initial_state_out and master_process:
+    os.makedirs(os.path.dirname(os.path.abspath(args.initial_state_out)), exist_ok=True)
+    torch.save(model.state_dict(), args.initial_state_out)
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
@@ -385,6 +404,8 @@ if batch_ratio != 1.0:
 # λ = λ_ref · √(B/B_ref) · (D_ref/D)
 # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
 weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
+if args.effective_weight_decay >= 0:
+    weight_decay_scaled = args.effective_weight_decay
 if weight_decay_scaled != args.weight_decay:
     print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
@@ -403,6 +424,13 @@ optimizer = model.setup_optimizer(
 if resuming:
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
+elif args.init_optimizer:
+    assert ddp_world_size == 1, "cross-stage optimizer transfer currently supports one rank"
+    from nanochat.curriculum_optim import import_optimizer
+    _optim = torch.load(args.init_optimizer, map_location="cpu")
+    import_optimizer(optimizer, orig_model, _optim, args.init_optimizer_vocab, vocab_size)
+    del _optim
+    print0(f"Carried optimizer moments from {args.init_optimizer}")
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -473,6 +501,12 @@ max_iterations = int(1.3 * num_iterations) + 10
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
 def get_lr_multiplier(it):
+    if args.schedule_total_bytes:
+        progress = min(1.0, (args.schedule_byte_offset + byte_frac * byte_budget) / args.schedule_total_bytes)
+        if progress < args.schedule_warmup_fraction:
+            return max(1e-3, progress / args.schedule_warmup_fraction)
+        remaining = min(1.0, (1 - progress) / args.warmdown_ratio)
+        return args.final_lr_frac + (1 - args.final_lr_frac) * remaining
     warmup_iters = args.warmup_steps
     if use_mixture:
         if it < warmup_iters:
@@ -492,6 +526,13 @@ def get_lr_multiplier(it):
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
 def get_muon_momentum(it):
+    if args.schedule_total_bytes:
+        progress = min(1.0, (args.schedule_byte_offset + byte_frac * byte_budget) / args.schedule_total_bytes)
+        if progress < args.schedule_warmup_fraction:
+            return 0.85 + 0.12 * progress / args.schedule_warmup_fraction
+        if progress >= 1 - args.warmdown_ratio:
+            return 0.97 - 0.07 * (progress - (1 - args.warmdown_ratio)) / args.warmdown_ratio
+        return 0.97
     if use_mixture:
         if it < 400:
             f = it / 400
@@ -513,6 +554,9 @@ def get_muon_momentum(it):
 
 # Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
 def get_weight_decay(it):
+    if args.schedule_total_bytes:
+        progress = min(1.0, (args.schedule_byte_offset + byte_frac * byte_budget) / args.schedule_total_bytes)
+        return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * progress))
     if use_mixture:
         return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * min(byte_frac, 1.0)))
     return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * it / num_iterations))

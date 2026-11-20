@@ -14,7 +14,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from nanochat.curriculum_vocab import BOS_ID, CurriculumTokenizer, get_lib
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.vocab_expand import expand, find_pairs, find_spans, padded, reduce_state_dict, resize_state_dict
+from nanochat.vocab_expand import expand, find_pairs, find_spans, padded, reduce_state_dict, resize_state_dict, pack_constituents, mean_source_rows
 
 TEXT = "the cat sat on the mat. Привет, мир! ที่และของ — naïve café 日本語 the cat the cat the cat\n" * 3
 
@@ -159,7 +159,7 @@ def test_expand_and_resize():
     n = (len(flat) - 1) // 64
     windows = torch.tensor(flat[: n * 64 + 1], dtype=torch.int32)[(torch.arange(n)[:, None] * 64 + torch.arange(65)[None])]
     # untrained net: entropies ~ log(257)=5.5 nats; eps=10 makes every strictly decreasing run mergeable
-    new_tok, stats, rows = expand(model, tok, windows, target_size=300, stage=1, eps=10.0, min_count=2, B=4, device="cpu", log=lambda *_: None)
+    new_tok, stats, rows = expand(model, tok, windows, target_size=300, stage=1, eps=10.0, min_count=2, B=4, device="cpu", log=lambda *_: None, embedding_init="pair_mean")
     V0, V1 = tok.get_vocab_size(), new_tok.get_vocab_size()
     assert V1 > V0 and V1 <= 300 and stats["added"] == V1 - V0
     assert all(len(t) >= 2 for t in new_tok.tokens[V0:]) and new_tok.stages[V0:] == [1] * (V1 - V0)
@@ -187,6 +187,42 @@ def test_expand_and_resize():
     x = torch.tensor([[BOS_ID] + new_tok.encode(TEXT)[:40]])
     loss = model2(x[:, :-1], x[:, 1:])
     assert torch.isfinite(loss)
+
+
+def test_unlimited_token_length_falls_back_without_changing_encoding():
+    tok = CurriculumTokenizer(use_c=True).extended([b"x" * 5000], 1)
+    assert tok.max_token_bytes == 0 and tok._c is None
+    assert tok.encode("x" * 5000) == [257]
+    assert tok.decode(tok.encode("x" * 5001)) == "x" * 5001
+
+
+def test_ragged_constituent_means_ignore_padding():
+    weights = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    sources = pack_constituents([[1, 2], [1, 3, 4]])
+    means = mean_source_rows(weights, sources)
+    assert torch.equal(means[0], weights[[1, 2]].mean(0))
+    assert torch.equal(means[1], weights[[1, 3, 4]].mean(0))
+
+
+def test_span_merge_grows_beyond_four_bytes_and_initializes_all_rows(monkeypatch):
+    import nanochat.vocab_expand as expansion
+    tok = CurriculumTokenizer(use_c=False)
+    model, _ = tiny_model(257)
+    ids = np.array([[BOS_ID] + list(b"abcdefghijk")])
+    ent = np.array([[np.inf, 2.0, .29, .25, .21, .18, .15, .12, .09, .06, .03, .01]])
+
+    def run(*args, **kwargs):
+        yield ids, ent, None
+
+    monkeypatch.setattr(expansion, "_run", run)
+    new_tok, stats, rows = expand(model, tok, None, 258, 1, min_count=1, device="cpu", log=lambda *_: None)
+    assert new_tok.tokens[-1] == b"abcdefghijk"
+    assert stats["embedding_init"] == "span_mean" and len(stats["constituent_ids"][0]) == 11
+    sd = model.state_dict()
+    resized = resize_state_dict(sd, 257, 258, rows)
+    for key in ("transformer.wte.weight", "lm_head.weight", *[k for k in sd if k.startswith("value_embeds.")]):
+        expected = sd[key][list(b"abcdefghijk")].float().mean(0).to(sd[key].dtype)
+        assert torch.allclose(resized[key][257], expected, atol=1e-7, rtol=1e-5)
 
 
 if __name__ == "__main__":

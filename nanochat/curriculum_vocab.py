@@ -113,7 +113,7 @@ def get_lib():
 class CurriculumTokenizer:
     """Byte-level vocabulary 0..255 = raw bytes, 256 = <|bos|>, 257.. = learned merges (append-only)."""
 
-    def __init__(self, tokens=None, stages=None, max_token_bytes=32, use_c=True):
+    def __init__(self, tokens=None, stages=None, max_token_bytes=0, use_c=True):
         # tokens[i] = bytes of token i; BOS (256) has empty bytes. stages[i] = curriculum stage that introduced i.
         if tokens is None:
             tokens = [bytes([b]) for b in range(N_BYTES)] + [b""]
@@ -131,11 +131,12 @@ class CurriculumTokenizer:
     # ---- construction / persistence -------------------------------------------------------------------
     def _build(self):
         self.maxlen = max(len(t) for t in self.tokens)
-        assert self.maxlen <= 4096, "token longer than the C hash buffer"
         self.index = {t: i for i, t in enumerate(self.tokens) if i != BOS_ID}
         self._lens_desc = sorted({len(t) for t in self.tokens if t}, reverse=True)
         self._c = None
-        lib = get_lib() if self._use_c else None
+        # The optional C helper has a fixed scratch buffer. Longer tokens use the
+        # Python encoder, so this implementation detail never limits the vocabulary.
+        lib = get_lib() if self._use_c and self.maxlen <= 4096 else None
         if lib is not None:
             blob = b"".join(self.tokens)
             lens = np.array([len(t) for t in self.tokens], dtype=np.int32)
@@ -150,7 +151,7 @@ class CurriculumTokenizer:
     def from_dir(cls, path, use_c=True):
         with open(os.path.join(path, VOCAB_FILE)) as f:
             d = json.load(f)
-        return cls([bytes.fromhex(h) for h in d["tokens"]], d["stages"], d.get("max_token_bytes", 32), use_c=use_c)
+        return cls([bytes.fromhex(h) for h in d["tokens"]], d["stages"], d.get("max_token_bytes", 0), use_c=use_c)
 
     def save(self, path):
         os.makedirs(path, exist_ok=True)
@@ -163,7 +164,7 @@ class CurriculumTokenizer:
     def extended(self, new_tokens, stage):
         """A new tokenizer with `new_tokens` (list of bytes, none already present) appended."""
         for t in new_tokens:
-            assert t not in self.index and len(t) >= 2 and len(t) <= self.max_token_bytes, t
+            assert t not in self.index and len(t) >= 2 and (not self.max_token_bytes or len(t) <= self.max_token_bytes), t
         assert len(set(new_tokens)) == len(new_tokens)
         return CurriculumTokenizer(self.tokens + list(new_tokens), self.stages + [stage] * len(new_tokens),
                                    self.max_token_bytes, use_c=self._use_c)

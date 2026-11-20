@@ -34,6 +34,7 @@ p.add_argument("--tag", required=True, help="experiment tag; run tags are <tag>_
 p.add_argument("--phase", default="chain", choices=["chain", "baseline", "bpe"])
 p.add_argument("--k", type=int, nargs="*", default=[], help="baseline: stage vocabularies to train from scratch")
 p.add_argument("--root", default="", help="vocabulary directory root (default: $NANOCHAT_BASE_DIR/vocab_curriculum/<tag>)")
+p.add_argument("--initial-tokenizer", default="", help="optional native curriculum vocabulary seed directory (e.g. seeded BPE-4K)")
 p.add_argument("--manifest", required=True)
 p.add_argument("--tiers", default="")
 p.add_argument("--depth", type=int, default=10)
@@ -41,8 +42,8 @@ p.add_argument("--steps-per-stage", type=int, default=2000)
 p.add_argument("--vocab-schedule", default="4096,8192,16384,32768,65536", help="vocab size after each expansion")
 p.add_argument("--eps", type=float, default=0.3)
 p.add_argument("--min-count", type=int, default=5)
-p.add_argument("--embedding-init", choices=["pair_mean", "hidden"], default="pair_mean")
-p.add_argument("--max-token-bytes", type=int, default=32)
+p.add_argument("--embedding-init", choices=["pair_mean", "span_mean", "hidden"], default="span_mean")
+p.add_argument("--max-token-bytes", type=int, default=0, help="0 = no artificial byte-length limit")
 p.add_argument("--sample-mb", type=float, default=16.0)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--bpe-tokenizer", default="", help="HF tokenizer.json for --phase bpe")
@@ -100,7 +101,8 @@ def vdir(k):
 
 def make_v0():
     if not os.path.exists(os.path.join(vdir(0), "curriculum_vocab.json")):
-        t = CurriculumTokenizer(max_token_bytes=args.max_token_bytes)
+        t = CurriculumTokenizer.from_dir(args.initial_tokenizer) if args.initial_tokenizer else CurriculumTokenizer(max_token_bytes=args.max_token_bytes)
+        t.max_token_bytes = args.max_token_bytes
         t.save(vdir(0))
         open(os.path.join(vdir(0), "DONE"), "w").close()
 
