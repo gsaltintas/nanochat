@@ -4,7 +4,8 @@ Vocabulary-curriculum driver (Yu, 2025, arXiv:2502.17910) on nanochat; restartab
 Curriculum chain (default): stage 0 trains from scratch on the raw-byte vocabulary (256 bytes + <|bos|>);
 after every stage the vocabulary is expanded by entropy-guided merging (scripts/vocab_expand.py) to the next size in
 --vocab-schedule, the checkpoint is resized (default: mean of the two constituent embedding rows) and training continues with a
-fresh optimizer. Every stage runs --steps-per-stage optimizer steps of --total-batch-size tokens, i.e. equal compute.
+fresh optimizer. Every stage runs --steps-per-stage updates of --total-batch-size tokens; vocabulary/head sizes
+vary, so equal steps and tokens are only a compute proxy.
 Schedule entries below the current vocabulary size perform prefix reduction instead, enabling decremental or
 alternating curricula. Sizes include the 256 base bytes and BOS; expansion targets are upper bounds.
 
@@ -13,7 +14,7 @@ alternating curricula. Sizes include the 256 base bytes and BOS; expansion targe
 
 Baselines (--phase baseline --k K): the paper's "compute matching" control. A model is trained *from scratch* on the
 stage-K vocabulary (the vocabulary the curriculum had at stage K) for (K+1) x steps-per-stage steps, i.e. the same
-total compute as the curriculum has used when it reaches stage K. --phase bpe trains a standard BPE tokenizer
+total optimizer steps as the curriculum has used when it reaches stage K. --phase bpe uses a standard BPE tokenizer
 (--bpe-tokenizer) for the full (K_max+1) x steps-per-stage steps as an extra reference.
 
 Everything is skipped if already finished, so the same command can simply be re-run after a preemption.
