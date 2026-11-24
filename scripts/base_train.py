@@ -425,9 +425,13 @@ if resuming:
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
 elif args.init_optimizer:
-    assert ddp_world_size == 1, "cross-stage optimizer transfer currently supports one rank"
     from nanochat.curriculum_optim import import_optimizer
-    _optim = torch.load(args.init_optimizer, map_location="cpu")
+    _optim_path = args.init_optimizer
+    if ddp_world_size > 1:
+        if not _optim_path.endswith("_rank0.pt"):
+            raise ValueError("--init-optimizer must name the rank0 checkpoint")
+        _optim_path = _optim_path[:-len("_rank0.pt")] + f"_rank{ddp_rank}.pt"
+    _optim = torch.load(_optim_path, map_location="cpu")
     import_optimizer(optimizer, orig_model, _optim, args.init_optimizer_vocab, vocab_size)
     del _optim
     print0(f"Carried optimizer moments from {args.init_optimizer}")
@@ -617,6 +621,10 @@ while True:
             val_bpb = sum(held) / len(held)  # macro average over languages
             print0(f"Step {step:05d} | " + " | ".join(f"{k}: {v:.4f}" for k, v in sorted(lang_bpb.items())))
             wandb_run.log({"step": step, **{f"lang/{k}": v for k, v in lang_bpb.items()}})
+            if last_step:
+                _global_bytes = torch.tensor(sum(dataloader_state_dict["bytes_consumed"].values()), dtype=torch.float64, device=device)
+                if ddp:
+                    dist.all_reduce(_global_bytes, op=dist.ReduceOp.SUM)
             if last_step and master_process:  # machine-readable end-of-run result (also marks a finished stage)
                 _bytes = sum(dataloader_state_dict["bytes_consumed"].values())
                 _tmp = os.path.join(checkpoint_dir, "eval_final.json.tmp")
@@ -624,6 +632,7 @@ while True:
                 with open(_tmp, "w") as _f:
                     json.dump({"step": step, "vocab_size": vocab_size, "depth": args.depth, "val_bpb_macro": sum(held) / len(held),
                                "lang_bpb": lang_bpb, "bytes_consumed_rank0": _bytes, "total_batch_size": total_batch_size,
+                               "bytes_consumed_global": _global_bytes.item(), "world_size": ddp_world_size,
                                "tokens_per_byte": {l: lang_evaluator.tpb[(l, "heldout")] for l in lang_names}}, _f, indent=1)
                 os.replace(_tmp, os.path.join(checkpoint_dir, "eval_final.json"))
         else:

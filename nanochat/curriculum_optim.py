@@ -1,7 +1,8 @@
-"""Transfer single-rank optimizer moments across a vocabulary resize."""
+"""Transfer optimizer moments across a vocabulary resize, including row shards."""
 import copy
 
 import torch
+import torch.distributed as dist
 
 
 def import_optimizer(optimizer, model, saved, old_vocab, new_vocab):
@@ -16,6 +17,8 @@ def import_optimizer(optimizer, model, saved, old_vocab, new_vocab):
     if len(state["param_groups"]) != len(current["param_groups"]):
         raise ValueError("optimizer group layout changed")
     names = {id(p): n for n, p in model.named_parameters()}
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    rank = dist.get_rank() if dist.is_initialized() else 0
     for old_group, current_group, live in zip(state["param_groups"], current["param_groups"], optimizer.param_groups):
         if len(old_group["params"]) != len(current_group["params"]):
             raise ValueError("optimizer parameter layout changed")
@@ -29,9 +32,22 @@ def import_optimizer(optimizer, model, saved, old_vocab, new_vocab):
                     if torch.is_tensor(value) and value.ndim == param.ndim:
                         if value.shape[1:] != param.shape[1:]:
                             raise ValueError(f"optimizer shape mismatch for {name}/{key}")
+                        sharded = world > 1 and param.numel() >= 1024
+                        if sharded:
+                            # Vocabulary growth changes row ownership. Reassemble the old
+                            # global moments before partitioning at the new boundaries.
+                            local = value.to(param.device).contiguous()
+                            shards = [torch.empty_like(local) for _ in range(world)]
+                            dist.all_gather(shards, local)
+                            value = torch.cat(shards).cpu()
+                            del local, shards
                         block = value.new_zeros(param.shape)
                         keep = min(old_vocab, new_vocab)
                         block[:keep] = value[:keep]
+                        if sharded:
+                            if param.shape[0] % world:
+                                raise ValueError("new vocabulary rows must divide world size")
+                            block = block.chunk(world)[rank].clone()
                         state["state"][old_id][key] = block
         old_group.update({k: v for k, v in current_group.items() if k != "params"})
     optimizer.load_state_dict(state)
