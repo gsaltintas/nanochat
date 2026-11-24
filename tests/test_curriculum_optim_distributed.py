@@ -1,7 +1,7 @@
 """Check row ownership after expansion with real distributed collectives.
 
 CPU: pytest tests/test_curriculum_optim_distributed.py
-GPU: TORCH_COMPILE_DISABLE=1 torchrun --standalone --nproc_per_node=2 tests/test_curriculum_optim_distributed.py
+GPU: torchrun --standalone --nproc_per_node=2 tests/test_curriculum_optim_distributed.py
 """
 import os
 from pathlib import Path
@@ -28,6 +28,9 @@ def check(rank, rendezvous, cuda=False):
     device = torch.device(f"cuda:{rank}" if cuda else "cpu")
     if cuda:
         torch.cuda.set_device(device)
+        # Test the optimizer arithmetic/collectives without compilation latency.
+        import nanochat.optim as optim_module
+        optim_module.adamw_step_fused = optim_module.adamw_step_fused._torchdynamo_orig_callable
     dist.init_process_group("nccl" if cuda else "gloo", init_method=rendezvous, rank=rank, world_size=2)
     try:
         old = Model(320, device)
