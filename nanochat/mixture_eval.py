@@ -13,9 +13,11 @@ from nanochat.loss_eval import evaluate_bpb
 
 
 class LangEvaluator:
-    def __init__(self, tokenizer, manifest, B, T, device, max_mb=None):
+    def __init__(self, tokenizer, manifest, B, T, device, max_mb=None, mono=None, vocab_size=None):
         self.B, self.T, self.device = B, T, device
+        self.mono, self.vocab_size = mono, vocab_size  # mono: evaluate each language with its own tokenizer
         self.windows = {}  # (lang, split) -> LongTensor (n_windows, T+1)
+        self.tpb_mono = {}
         self.tpb = {}      # (lang, split) -> canonical tokens per byte, over the docs actually used
         bos = tokenizer.get_bos_token_id()
         for lang, entry in manifest["languages"].items():
@@ -30,11 +32,14 @@ class LangEvaluator:
                         tot += nb
                         keep += 1
                     texts, nbytes = texts[:keep], nbytes[:keep]
+                self.tpb[(lang, split)] = (  # canonical (shared tokenizer) tokens per byte, used for hyperparameter scaling
+                    sum(len(i) + 1 for i in tokenizer.encode(texts)) / max(1, sum(nbytes)))
                 flat = []
-                for ids in tokenizer.encode(texts):
+                for ids in (mono[lang] if mono is not None else tokenizer).encode(texts):
                     flat.append(bos)
                     flat.extend(ids)
-                self.tpb[(lang, split)] = len(flat) / max(1, sum(nbytes))
+                if mono is not None:
+                    self.tpb_mono[(lang, split)] = len(flat) / max(1, sum(nbytes))
                 n = (len(flat) - 1) // T
                 flat = torch.tensor(flat[: n * T + 1], dtype=torch.long)
                 # overlapping-by-one windows: row i covers flat[i*T : i*T + T + 1]
@@ -57,5 +62,6 @@ class LangEvaluator:
                     row = mine[s].to(self.device)
                     yield row[:, :-1].contiguous(), row[:, 1:].contiguous()
 
-            out[f"{split}/bpb/{lang}"] = evaluate_bpb(model, batches(), steps, token_bytes)
+            tb = token_bytes if self.mono is None else self.mono.token_bytes(lang, self.vocab_size, self.device)
+            out[f"{split}/bpb/{lang}"] = evaluate_bpb(model, batches(), steps, tb)
         return out

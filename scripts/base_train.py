@@ -99,6 +99,8 @@ parser.add_argument("--stochastic-p", type=float, default=0.0, help="StochasTok 
 parser.add_argument("--stochastic-langs", type=str, default="", help="comma-separated languages that get stochastic tokenization (default: all but eng_Latn)")
 parser.add_argument("--stochastic-from-epoch", type=int, default=1, help="first epoch (per language) on which stochastic tokenization applies")
 parser.add_argument("--stochastic-raw-splits", action="store_true", help="allow splits that cut through a multi-byte character (default: character-safe only)")
+parser.add_argument("--mono-tokenizers-dir", type=str, default="", help="dir with <lang>/tokenizer.json per language: documents are tokenized by their own language's tokenizer (language-local ids, no union vocab). --tokenizer-path is still the shared tokenizer")
+parser.add_argument("--mono-p", type=float, default=1.0, help="probability a document uses its own language's tokenizer (else the shared one); needs --mono-tokenizers-dir")
 parser.add_argument("--data-seed", type=int, default=0, help="seed for epoch shuffles and StochasTok")
 parser.add_argument("--init-seed", type=int, default=42, help="seed for model initialization (compute_init always used 42; the launchers pass 42 + seed)")
 parser.add_argument("--doc-log-dir", type=str, default="", help="write a per-rank SQLite log of every sampled document here")
@@ -156,6 +158,12 @@ else:
     tokenizer = get_tokenizer()
     token_bytes = get_token_bytes(device=device)
 vocab_size = tokenizer.get_vocab_size()
+mono = None
+if args.mono_tokenizers_dir:
+    assert args.mixture_manifest, "per-language tokenizers need the mixture loader"
+    from nanochat.mono_tokenizers import MonoTokenizers
+    mono = MonoTokenizers(args.mono_tokenizers_dir, list(json.load(open(args.mixture_manifest))["languages"]))
+    vocab_size = max(vocab_size, mono.get_vocab_size())  # all languages share the embedding rows 0..vocab_size-1
 use_mixture = bool(args.mixture_manifest)
 if use_mixture:
     assert args.tokenizer_path, "the mixture loader needs --tokenizer-path (HF tokenizer)"
@@ -170,7 +178,7 @@ if use_mixture:
     stochastic_langs = set(args.stochastic_langs.split(",")) if args.stochastic_langs else {l for l in manifest["languages"] if l != "eng_Latn"}
     byte_budget = int(args.byte_budget_mb * 1e6) if args.byte_budget_mb > 0 else total_budget_bytes(manifest, tiers)
     print0(f"Mixture: tiers={tiers or 'all 1'} | stochastic p={args.stochastic_p} on {sorted(stochastic_langs) if args.stochastic_p > 0 else 'none'} | byte budget {byte_budget/1e6:,.0f} MB")
-    lang_evaluator = LangEvaluator(tokenizer, manifest, args.device_batch_size, args.max_seq_len, device, max_mb=None if args.lang_eval_mb < 0 else args.lang_eval_mb)
+    lang_evaluator = LangEvaluator(tokenizer, manifest, args.device_batch_size, args.max_seq_len, device, max_mb=None if args.lang_eval_mb < 0 else args.lang_eval_mb, mono=mono, vocab_size=vocab_size)
     # Estimated token horizon (only for batch-size / weight-decay scaling and ETA): canonical tokens/byte per
     # language from the held-out windows, inflated by ~0.85*p for stochastic languages (measured in the survey).
     est_tokens, est_tokens_canonical = 0.0, 0.0
@@ -457,7 +465,7 @@ if use_mixture:
     train_loader = mixture_data_loader(
         tokenizer, manifest, tiers, args.device_batch_size, args.max_seq_len, device=device, seed=args.data_seed,
         stochastic_p=args.stochastic_p, stochastic_langs=stochastic_langs, stochastic_from_epoch=args.stochastic_from_epoch,
-        char_safe=not args.stochastic_raw_splits, doclog=doclog, resume_state_dict=dataloader_resume_state_dict)
+        char_safe=not args.stochastic_raw_splits, doclog=doclog, mono=mono, mono_p=args.mono_p, resume_state_dict=dataloader_resume_state_dict)
 else:
     train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
     build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)

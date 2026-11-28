@@ -14,6 +14,9 @@ Reads the frozen pools written by gul-epfl-tokenization/src/data/build_mixture.p
     (nanochat's default BOS-bestfit packing crops ~35% of tokens, which would make the
     canonical and stochastic arms see different amounts of unique text.)
 
+With `mono` (nanochat.mono_tokenizers.MonoTokenizers) each document is tokenized by its own language's tokenizer
+with probability `mono_p` (shared tokenizer otherwise); ids are language-local, there is no union vocabulary.
+
 Bytes consumed are counted when the first token of a document enters a batch.
 """
 import json
@@ -80,7 +83,7 @@ class _Lang:
 def mixture_data_loader(
     tokenizer, manifest, tiers, B, T, device="cuda", seed=0,
     stochastic_p=0.0, stochastic_langs=(), stochastic_from_epoch=1, char_safe=True,
-    doclog=None, resume_state_dict=None, chunk_docs=64,
+    doclog=None, resume_state_dict=None, chunk_docs=64, mono=None, mono_p=1.0,
 ):
     ddp, rank, _, world = get_dist_info()
     langs = {
@@ -90,6 +93,8 @@ def mixture_data_loader(
     # StochasTok is built (and the RNG streams used) only if some language needs it
     st = StochasTok(tokenizer, char_safe=char_safe) if stochastic_p > 0 and stochastic_langs else None
     bos = tokenizer.get_bos_token_id()
+    assert mono is None or mono.get_bos_token_id() == bos, "per-language and shared tokenizers need the same BOS id"
+    assert mono is None or st is None, "StochasTok on top of per-language tokenizers is not implemented"
     if resume_state_dict:
         for name, s in resume_state_dict["langs"].items():
             L = langs[name]
@@ -117,7 +122,18 @@ def mixture_data_loader(
             name = min(langs, key=lambda n: langs[n].bytes_drawn / langs[n].share)
             doc_id, text, nbytes, epoch, pre = langs[name].draw()
             picked.append((name, doc_id, text, nbytes, epoch, pre))
-        ids_list = tokenizer.encode([p[2] for p in picked])
+        # a document goes to its own language's tokenizer with probability mono_p (decided per doc and epoch,
+        # reproducible); otherwise to the shared tokenizer
+        use_mono = [mono is not None and (mono_p >= 1.0 or random.Random(zlib.crc32(f"{seed}|mono|{p[1]}|{p[4]}".encode())).random() < mono_p)
+                    for p in picked]
+        ids_list = [None] * len(picked)
+        groups = {}
+        for i, (p, m) in enumerate(zip(picked, use_mono)):
+            groups.setdefault(p[0] if m else None, []).append(i)
+        for key, idx in groups.items():
+            enc = (tokenizer if key is None else mono[key]).encode([picked[i][2] for i in idx])
+            for i, ids in zip(idx, enc):
+                ids_list[i] = ids
         new = []
         for (name, doc_id, _, nbytes, epoch, pre), ids in zip(picked, ids_list):
             stochastic = st is not None and name in stochastic_langs and epoch >= stochastic_from_epoch
