@@ -760,7 +760,8 @@ while True:
         model.train()
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-    if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+    save_final = last_step and (not args.mixture_single_pass or step != args.resume_from_step)
+    if save_final or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
         if doclog is not None:
             doclog.flush()
         loader_checkpoint = finite_loader.state_dict() if args.mixture_single_pass else dataloader_state_dict
