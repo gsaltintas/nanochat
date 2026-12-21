@@ -87,6 +87,7 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 # Multilingual mixture with a fixed *data* (byte) budget (see nanochat/mixture_loader.py)
 parser.add_argument("--tokenizer-path", type=str, default="", help="HF tokenizer.json (dir or file); empty = nanochat's own tokenizer")
 parser.add_argument("--mixture-manifest", type=str, default="", help="manifest.json from build_mixture.py; enables the mixture dataloader")
+parser.add_argument("--mixture-single-pass", action="store_true", help="consume each E=1 mixture document once, masking the distributed tail")
 parser.add_argument("--tiers", type=str, default="", help="repetition tier per language, e.g. rus_Cyrl=1,vie_Latn=4 (default 1)")
 parser.add_argument("--init-weights", type=str, default="", help="model_*.pt-style state dict to start from (e.g. the resized checkpoint of a vocabulary-curriculum stage); ignored when resuming")
 parser.add_argument("--init-optimizer", default="", help="single-rank optimizer state from a previous curriculum stage")
@@ -114,6 +115,9 @@ parser.add_argument("--lang-eval-mb", type=float, default=-1, help="cap MB per l
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+if args.mixture_single_pass and (not args.mixture_manifest or args.stochastic_p != 0 or args.mono_tokenizers_dir
+                                 or args.fixed_steps or args.byte_budget_mb > 0 or args.doc_log_dir):
+    parser.error("--mixture-single-pass needs a canonical mixture with its full manifest byte budget")
 if args.init_input_embeddings and args.init_weights:
     parser.error("--init-input-embeddings cannot be combined with --init-weights")
 user_config = vars(args).copy()  # for logging
@@ -181,6 +185,8 @@ if use_mixture:
     from nanochat.doclog import DocLog
     manifest = load_manifest(args.mixture_manifest)
     tiers = parse_tiers(args.tiers)
+    if args.mixture_single_pass and any(e != 1 for e in tiers.values()):
+        parser.error("--mixture-single-pass requires E=1 for every language")
     stochastic_langs = set(args.stochastic_langs.split(",")) if args.stochastic_langs else {l for l in manifest["languages"] if l != "eng_Latn"}
     byte_budget = int(args.byte_budget_mb * 1e6) if args.byte_budget_mb > 0 else total_budget_bytes(manifest, tiers)
     print0(f"Mixture: tiers={tiers or 'all 1'} | stochastic p={args.stochastic_p} on {sorted(stochastic_langs) if args.stochastic_p > 0 else 'none'} | byte budget {byte_budget/1e6:,.0f} MB")
@@ -500,7 +506,12 @@ if resuming and use_mixture:
     assert _per_rank is not None, f"missing loader state for rank {ddp_rank} at step {args.resume_from_step}"
     dataloader_resume_state_dict = _per_rank
 doclog = None
-if use_mixture:
+if args.mixture_single_pass:
+    from nanochat.single_pass import SinglePassMixture
+    finite_loader = SinglePassMixture(tokenizer, manifest, args.device_batch_size, args.max_seq_len,
+                                      ddp_rank, ddp_world_size, args.data_seed, dataloader_resume_state_dict)
+    dataloader_state_dict = finite_loader.stats()
+elif use_mixture:
     if args.doc_log_dir:
         doclog = DocLog(args.doc_log_dir, args.model_tag or f"d{args.depth}", ddp_rank, fresh=not resuming)
     train_loader = mixture_data_loader(
@@ -512,7 +523,8 @@ else:
     build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
 if resuming and use_mixture and doclog is not None:
     doclog.truncate_after(dataloader_resume_state_dict["batch_idx"] + 1)  # drop rows logged after the checkpoint (they will be re-logged)
-x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+if not args.mixture_single_pass:
+    x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
@@ -543,7 +555,7 @@ print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
 # then depends on how many tokens the arm produces per byte. `max_iterations` is only a safety stop.
 byte_frac = 0.0
 if resuming and use_mixture:  # schedules depend on progress, so restore it before the first step
-    _b = torch.tensor(float(sum(dataloader_resume_state_dict["bytes_consumed"].values())), device=device)
+    _b = torch.tensor(sum(dataloader_resume_state_dict["bytes_consumed"].values()), device=device)
     if is_ddp_initialized():
         dist.all_reduce(_b, op=dist.ReduceOp.SUM)
     byte_frac = _b.item() / byte_budget
@@ -657,8 +669,17 @@ def budget_report(state):
 
 # Go!
 while True:
-    last_step = (byte_frac >= 1.0 or step >= max_iterations) if use_mixture else (step == num_iterations) # loop runs one extra time so that we can eval/save at the end
+    last_step = (byte_frac >= 1.0 or (not args.mixture_single_pass and step >= max_iterations)) if use_mixture else (step == num_iterations) # loop runs one extra time so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
+    if last_step and args.mixture_single_pass:
+        coverage = torch.tensor([[dataloader_state_dict["docs_consumed"][l], dataloader_state_dict["bytes_consumed"][l]]
+                                 for l in lang_names], device=device)
+        if ddp:
+            dist.all_reduce(coverage, op=dist.ReduceOp.SUM)
+        expected = [[manifest["languages"][l]["tier_docs"]["1"], lang_pool_bytes[l]] for l in lang_names]
+        if coverage.tolist() != expected:
+            raise RuntimeError("Single-pass coverage differs from the manifest")
+        print0(f"Single-pass coverage verified: {sum(d for d, _ in expected):,} documents, {byte_budget:,} bytes")
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
@@ -742,6 +763,7 @@ while True:
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
         if doclog is not None:
             doclog.flush()
+        loader_checkpoint = finite_loader.state_dict() if args.mixture_single_pass else dataloader_state_dict
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -755,7 +777,7 @@ while True:
                 "device_batch_size": args.device_batch_size,
                 "max_seq_len": args.max_seq_len,
                 "total_batch_size": total_batch_size,
-                "dataloader_state_dict": dataloader_state_dict,
+                "dataloader_state_dict": loader_checkpoint,
                 "loop_state": { # all loop state (other than step) so that we can resume training
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
@@ -766,7 +788,7 @@ while True:
         )
         from nanochat.autoresume import save_loader_state, mark_complete, prune
         if use_mixture:
-            save_loader_state(checkpoint_dir, step, ddp_rank, dataloader_state_dict)
+            save_loader_state(checkpoint_dir, step, ddp_rank, loader_checkpoint)
         if is_ddp_initialized():
             dist.barrier()  # every rank has finished writing before the step is declared usable
         if master_process:
@@ -777,7 +799,7 @@ while True:
         if is_ddp_initialized():
             dist.barrier()
 
-    if args.debug_crash_at_step > 0 and step == args.debug_crash_at_step and not last_step:
+    if args.debug_crash_at_step > 0 and step == args.debug_crash_at_step and step != args.resume_from_step and not last_step:
         print0(f"DEBUG: simulating a preemption at step {step}")
         os._exit(3)
 
@@ -794,15 +816,32 @@ while True:
     if args.profile_updates and use_mixture:
         profile_bytes_before = sum(dataloader_state_dict["bytes_consumed"].values())
     t0 = time.time()
+    if args.mixture_single_pass:
+        batches = [finite_loader.batch() for _ in range(grad_accum_steps)]
+        valid = torch.tensor(sum(n for _, _, n in batches), device=device)
+        if ddp:
+            dist.all_reduce(valid, op=dist.ReduceOp.SUM)
+        global_valid = valid.item()
+        if global_valid == 0:
+            raise RuntimeError("Single-pass loader exhausted before reaching its byte budget")
+        train_loss = torch.zeros((), device=device)
     for micro_step in range(grad_accum_steps):
-        loss = model(x, y)
-        train_loss = loss.detach() # for logging
-        loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
+        if args.mixture_single_pass:
+            x, y, _ = batches[micro_step]
+            loss = model(x.to(device), y.to(device), loss_reduction="sum")
+            train_loss += loss.detach()
+            # Distributed MuonAdamW averages gradients across ranks.
+            loss = loss * (ddp_world_size / global_valid)
+        else:
+            loss = model(x, y)
+            train_loss = loss.detach() # for logging
+            loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
             scaler.scale(loss).backward()
         else:
             loss.backward()
-        x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+        if not args.mixture_single_pass:
+            x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
     # step the optimizer
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
@@ -825,9 +864,15 @@ while True:
     else:
         optimizer.step()
     model.zero_grad(set_to_none=True)
-    train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+    if args.mixture_single_pass:
+        if ddp:
+            dist.all_reduce(train_loss, op=dist.ReduceOp.SUM)
+        train_loss_f = train_loss.item() / global_valid
+        dataloader_state_dict = finite_loader.stats()
+    else:
+        train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
     if use_mixture:
-        bytes_t = torch.tensor(float(sum(dataloader_state_dict["bytes_consumed"].values())), device=device)
+        bytes_t = torch.tensor(sum(dataloader_state_dict["bytes_consumed"].values()), device=device)
         if is_ddp_initialized():
             dist.all_reduce(bytes_t, op=dist.ReduceOp.SUM)
         byte_frac = bytes_t.item() / byte_budget
