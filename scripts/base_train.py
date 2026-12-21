@@ -91,6 +91,7 @@ parser.add_argument("--init-optimizer", default="", help="single-rank optimizer 
 parser.add_argument("--init-optimizer-vocab", type=int, default=0, help="vocabulary size before the optimizer transfer")
 parser.add_argument("--initial-state-out", default="", help="save untrained weights for paired trunk initialization")
 parser.add_argument("--init-trunk", default="", help="initialize non-token-indexed parameters from untrained paired weights")
+parser.add_argument("--init-input-embeddings", default="", help="copy the input embeddings from a model checkpoint trained with the same tokenizer; ignored when resuming")
 parser.add_argument("--effective-weight-decay", type=float, default=-1, help="explicit Muon decay, bypassing token-horizon scaling")
 parser.add_argument("--schedule-total-bytes", type=float, default=0, help="use byte-normalized LR/momentum/decay; 0 keeps existing schedules")
 parser.add_argument("--schedule-byte-offset", type=float, default=0, help="bytes in completed stages for a continuous global schedule")
@@ -111,6 +112,8 @@ parser.add_argument("--lang-eval-mb", type=float, default=-1, help="cap MB per l
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+if args.init_input_embeddings and args.init_weights:
+    parser.error("--init-input-embeddings cannot be combined with --init-weights")
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -258,6 +261,16 @@ if not resuming and args.init_trunk and not args.init_weights:
             _current[_key] = _trunk[_key]
     model.load_state_dict(_current, strict=True)
     del _trunk, _current
+if not resuming and args.init_input_embeddings:
+    print0(f"Initializing input embeddings from {args.init_input_embeddings}")
+    donor = torch.load(args.init_input_embeddings, map_location="cpu", mmap=True, weights_only=True)
+    src_embeddings = donor.get("transformer.wte.weight", donor.get("_orig_mod.transformer.wte.weight"))
+    dst_embeddings = model.transformer.wte.weight
+    if src_embeddings is None or src_embeddings.shape != dst_embeddings.shape:
+        raise ValueError(f"input embeddings in {args.init_input_embeddings} must have shape {tuple(dst_embeddings.shape)}")
+    with torch.no_grad():
+        dst_embeddings.copy_(src_embeddings)
+    del donor, src_embeddings, dst_embeddings
 if not resuming and args.initial_state_out and master_process:
     os.makedirs(os.path.dirname(os.path.abspath(args.initial_state_out)), exist_ok=True)
     torch.save(model.state_dict(), args.initial_state_out)
