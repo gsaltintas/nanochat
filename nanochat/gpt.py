@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from nanochat.hierarchical_head import hierarchical_output
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.optim import MuonAdamW
 
@@ -38,6 +39,7 @@ class GPTConfig:
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
     use_value_embeddings: bool = True
+    hierarchical_head_sizes: tuple[int, ...] = ()
 
 
 def norm(x):
@@ -178,7 +180,12 @@ class GPT(nn.Module):
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
-        self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        head_rows = padded_vocab_size
+        if config.hierarchical_head_sizes:
+            head_rows = ((config.vocab_size + len(config.hierarchical_head_sizes) - 1 + pad_vocab_size_to - 1)
+                         // pad_vocab_size_to * pad_vocab_size_to)
+            self.register_buffer("head_token_positions", torch.empty(config.vocab_size, dtype=torch.long))
+        self.lm_head = Linear(config.n_embd, head_rows, bias=False)
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
@@ -224,6 +231,9 @@ class GPT(nn.Module):
         # Embedding and unembedding
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=0.8)
         torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
+        if self.config.hierarchical_head_sizes:
+            positions = self.head_token_positions
+            positions.copy_(torch.arange(self.config.vocab_size, device=positions.device))
 
         # Transformer blocks: uniform init with bound = sqrt(3) * std (same standard deviation as normal)
         n_embd = self.config.n_embd
@@ -511,6 +521,10 @@ class GPT(nn.Module):
         if x_backout is not None:
             x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
+
+        if self.config.hierarchical_head_sizes:
+            return hierarchical_output(x, self.lm_head.weight, self.head_token_positions,
+                                       self.config.hierarchical_head_sizes, targets, loss_reduction)
 
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]

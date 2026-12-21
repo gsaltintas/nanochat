@@ -73,6 +73,8 @@ parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR 
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 parser.add_argument("--auto-resume", action="store_true", help="on start, resume from the latest *complete* checkpoint in the checkpoint dir if there is one (for preemptible jobs that are restarted with the same command); also re-attaches to the same wandb run")
 parser.add_argument("--keep-checkpoints", type=int, default=1, help="after each complete checkpoint, delete older ones, keeping this many (0 = keep all)")
+parser.add_argument("--hierarchical-head-layout", default="", help="JSON shortlist/tail row layout for the two-level output head")
+parser.add_argument("--profile-updates", action="store_true", help="record per-update time, UTF-8 bytes and peak GPU allocation")
 parser.add_argument("--no-compile", action="store_true", help="skip torch.compile (debugging / CPU tests)")
 parser.add_argument("--debug-crash-at-step", type=int, default=-1, help="TEST ONLY: hard-exit at this step to simulate a preemption")
 # Evaluation
@@ -215,6 +217,14 @@ torch.manual_seed(args.init_seed)  # compute_init seeded with 42; re-seed so tha
 if device_type == "cuda":
     torch.cuda.manual_seed(args.init_seed)
 
+head_sizes = ()
+if args.hierarchical_head_layout:
+    from nanochat.hierarchical_head import read_layout, pack_output_weight
+
+    if args.fp8:
+        raise ValueError("the hierarchical head does not support --fp8")
+    head_order, head_sizes = read_layout(args.hierarchical_head_layout, vocab_size)
+
 def build_model_meta(depth):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
@@ -227,6 +237,7 @@ def build_model_meta(depth):
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
         use_value_embeddings=not args.no_value_embeddings,
+        hierarchical_head_sizes=head_sizes,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -239,6 +250,8 @@ model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
 model.init_weights() # 3) All tensors get initialized
+if head_sizes:
+    model.head_token_positions.copy_(head_order.argsort())
 
 # If we are resuming, overwrite the model parameters with those of the checkpoint
 base_dir = get_base_dir()
@@ -277,12 +290,25 @@ if not resuming and args.initial_state_out and master_process:
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+    if head_sizes:
+        saved_sizes = meta_data["model_config"].get("hierarchical_head_sizes", ())
+        saved_positions = model_data.get("head_token_positions")
+        if (tuple(saved_sizes) != head_sizes or saved_positions is None
+                or not torch.equal(saved_positions, model.head_token_positions)):
+            raise ValueError("hierarchical head layout changed on resume")
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
 elif args.init_weights:
     print0(f"Initializing weights from {args.init_weights}")
     _sd = torch.load(args.init_weights, map_location=device)
-    model.load_state_dict({k.removeprefix("_orig_mod."): v for k, v in _sd.items()}, strict=True, assign=True)
+    _sd = {k.removeprefix("_orig_mod."): v for k, v in _sd.items()}
+    if head_sizes:
+        if "head_token_positions" in _sd:
+            raise ValueError("use --auto-resume to continue a hierarchical checkpoint; --init-weights expects dense weights")
+        _sd["lm_head.weight"] = pack_output_weight(_sd["lm_head.weight"], head_order,
+                                                   head_sizes, model.lm_head.weight.size(0))
+        _sd["head_token_positions"] = model.head_token_positions
+    model.load_state_dict(_sd, strict=True, assign=True)
     del _sd
 
 # -----------------------------------------------------------------------------
@@ -763,6 +789,10 @@ while True:
     # single training step
     # evaluate the gradient
     synchronize()
+    if args.profile_updates and device_type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    if args.profile_updates and use_mixture:
+        profile_bytes_before = sum(dataloader_state_dict["bytes_consumed"].values())
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         loss = model(x, y)
@@ -806,6 +836,10 @@ while True:
     synchronize()
     t1 = time.time()
     dt = t1 - t0
+    if args.profile_updates and master_process:
+        peak = torch.cuda.max_memory_allocated(device) if device_type == "cuda" else None
+        raw_bytes = sum(dataloader_state_dict["bytes_consumed"].values()) - profile_bytes_before if use_mixture else None
+        print0("PROFILE " + json.dumps(dict(step=step, seconds=dt, rank0_utf8_bytes=raw_bytes, rank0_peak_bytes=peak)))
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)

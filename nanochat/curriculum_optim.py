@@ -17,6 +17,9 @@ def import_optimizer(optimizer, model, saved, old_vocab, new_vocab):
     if len(state["param_groups"]) != len(current["param_groups"]):
         raise ValueError("optimizer group layout changed")
     names = {id(p): n for n, p in model.named_parameters()}
+    head_positions = getattr(model, "head_token_positions", None)
+    if head_positions is not None:
+        head_positions = head_positions.cpu()
     world = dist.get_world_size() if dist.is_initialized() else 1
     rank = dist.get_rank() if dist.is_initialized() else 0
     for old_group, current_group, live in zip(state["param_groups"], current["param_groups"], optimizer.param_groups):
@@ -43,7 +46,10 @@ def import_optimizer(optimizer, model, saved, old_vocab, new_vocab):
                             del local, shards
                         block = value.new_zeros(param.shape)
                         keep = min(old_vocab, new_vocab)
-                        block[:keep] = value[:keep]
+                        if name == "lm_head.weight" and head_positions is not None:
+                            block[head_positions[:keep]] = value[:keep]
+                        else:
+                            block[:keep] = value[:keep]
                         if sharded:
                             if param.shape[0] % world:
                                 raise ValueError("new vocabulary rows must divide world size")
