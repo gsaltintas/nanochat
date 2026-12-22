@@ -978,6 +978,7 @@ if use_mixture:
     print0(f"Final {budget_line}")
     wandb_run.log({"step": step, **budget_log})
 if use_mixture and master_process:
-    print0(f"Final: {step:,} steps, {byte_frac*100:.1f}% of byte budget, tokens (rank 0) per language: {dataloader_state_dict['tokens_consumed']}")
+    unit = "update" if args.fixed_steps > 0 else "byte"
+    print0(f"Final: {step:,} steps, {byte_frac*100:.1f}% of {unit} budget, tokens (rank 0) per language: {dataloader_state_dict['tokens_consumed']}")
 wandb_run.finish() # wandb run finish
 compute_cleanup()
