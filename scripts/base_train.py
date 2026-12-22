@@ -97,6 +97,8 @@ parser.add_argument("--init-trunk", default="", help="initialize non-token-index
 parser.add_argument("--init-input-embeddings", default="", help="copy the input embeddings from a model checkpoint trained with the same tokenizer; ignored when resuming")
 parser.add_argument("--effective-weight-decay", type=float, default=-1, help="explicit Muon decay, bypassing token-horizon scaling")
 parser.add_argument("--schedule-total-bytes", type=float, default=0, help="use byte-normalized LR/momentum/decay; 0 keeps existing schedules")
+parser.add_argument("--schedule-total-steps", type=int, default=0, help="full LR/momentum/decay horizon for a staged fixed-step run")
+parser.add_argument("--schedule-step-offset", type=int, default=0, help="updates completed before this fixed-step stage")
 parser.add_argument("--schedule-byte-offset", type=float, default=0, help="bytes in completed stages for a continuous global schedule")
 parser.add_argument("--schedule-warmup-fraction", type=float, default=0.05)
 parser.add_argument("--fixed-steps", type=int, default=0, help="mixture mode: train exactly this many steps, with the LR/momentum/weight-decay schedules driven by step progress instead of byte progress (vocabulary curriculum: every stage has the same compute). Needs --total-batch-size")
@@ -120,6 +122,11 @@ if args.mixture_single_pass and (not args.mixture_manifest or args.stochastic_p 
     parser.error("--mixture-single-pass needs a canonical mixture with its full manifest byte budget")
 if args.init_input_embeddings and args.init_weights:
     parser.error("--init-input-embeddings cannot be combined with --init-weights")
+if args.schedule_total_steps or args.schedule_step_offset:
+    if (args.fixed_steps <= 0 or args.schedule_step_offset < 0
+            or args.schedule_step_offset + args.fixed_steps > args.schedule_total_steps
+            or args.schedule_total_bytes or args.schedule_byte_offset):
+        parser.error("the global step schedule needs fixed steps within its horizon and no byte schedule")
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -561,13 +568,22 @@ if resuming and use_mixture:  # schedules depend on progress, so restore it befo
     byte_frac = _b.item() / byte_budget
     if args.fixed_steps > 0:
         byte_frac = args.resume_from_step / args.fixed_steps
-    print0(f"Resumed at step {args.resume_from_step}: {byte_frac*100:.1f}% of the byte budget already consumed")
+    unit = "update" if args.fixed_steps > 0 else "byte"
+    print0(f"Resumed at step {args.resume_from_step}: {byte_frac*100:.1f}% of the {unit} budget already consumed")
 max_iterations = int(1.3 * num_iterations) + 10
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
-def get_lr_multiplier(it):
+def global_schedule_progress(it):
+    if args.schedule_total_steps:
+        return min(1.0, (args.schedule_step_offset + it) / args.schedule_total_steps)
     if args.schedule_total_bytes:
-        progress = min(1.0, (args.schedule_byte_offset + byte_frac * byte_budget) / args.schedule_total_bytes)
+        return min(1.0, (args.schedule_byte_offset + byte_frac * byte_budget) / args.schedule_total_bytes)
+    return None
+
+
+def get_lr_multiplier(it):
+    progress = global_schedule_progress(it)
+    if progress is not None:
         if progress < args.schedule_warmup_fraction:
             return max(1e-3, progress / args.schedule_warmup_fraction)
         remaining = min(1.0, (1 - progress) / args.warmdown_ratio)
@@ -591,8 +607,8 @@ def get_lr_multiplier(it):
 
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
 def get_muon_momentum(it):
-    if args.schedule_total_bytes:
-        progress = min(1.0, (args.schedule_byte_offset + byte_frac * byte_budget) / args.schedule_total_bytes)
+    progress = global_schedule_progress(it)
+    if progress is not None:
         if progress < args.schedule_warmup_fraction:
             return 0.85 + 0.12 * progress / args.schedule_warmup_fraction
         if progress >= 1 - args.warmdown_ratio:
@@ -619,8 +635,8 @@ def get_muon_momentum(it):
 
 # Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
 def get_weight_decay(it):
-    if args.schedule_total_bytes:
-        progress = min(1.0, (args.schedule_byte_offset + byte_frac * byte_budget) / args.schedule_total_bytes)
+    progress = global_schedule_progress(it)
+    if progress is not None:
         return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * progress))
     if use_mixture:
         return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * min(byte_frac, 1.0)))
