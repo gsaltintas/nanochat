@@ -75,6 +75,7 @@ parser.add_argument("--auto-resume", action="store_true", help="on start, resume
 parser.add_argument("--keep-checkpoints", type=int, default=1, help="after each complete checkpoint, delete older ones, keeping this many (0 = keep all)")
 parser.add_argument("--hierarchical-head-layout", default="", help="JSON shortlist/tail row layout for the two-level output head")
 parser.add_argument("--profile-updates", action="store_true", help="record per-update time, UTF-8 bytes and peak GPU allocation")
+parser.add_argument("--count-input-bytes", action="store_true", help="count UTF-8 bytes in packed model inputs, excluding special tokens and lookahead")
 parser.add_argument("--no-compile", action="store_true", help="skip torch.compile (debugging / CPU tests)")
 parser.add_argument("--debug-crash-at-step", type=int, default=-1, help="TEST ONLY: hard-exit at this step to simulate a preemption")
 # Evaluation
@@ -117,6 +118,8 @@ parser.add_argument("--lang-eval-mb", type=float, default=-1, help="cap MB per l
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+if args.count_input_bytes and (not args.mixture_manifest or args.mixture_single_pass or args.mono_tokenizers_dir):
+    parser.error("--count-input-bytes needs the packed mixture loader and a shared tokenizer")
 if args.mixture_single_pass and (not args.mixture_manifest or args.stochastic_p != 0 or args.mono_tokenizers_dir
                                  or args.fixed_steps or args.byte_budget_mb > 0 or args.doc_log_dir):
     parser.error("--mixture-single-pass needs a canonical mixture with its full manifest byte budget")
@@ -133,6 +136,8 @@ user_config = vars(args).copy()  # for logging
 
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+if args.count_input_bytes and ddp_world_size != 1:
+    parser.error("--count-input-bytes currently supports single-rank training")
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
@@ -659,6 +664,10 @@ else:
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
+input_bytes = None
+if args.count_input_bytes:
+    initial_bytes = loop_state["input_bytes"] if resuming else 0
+    input_bytes = torch.tensor(initial_bytes, dtype=torch.int64, device=device)
 
 # Figure out the needed gradient accumulation micro-steps to reach the desired total batch size per step
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
@@ -719,7 +728,8 @@ while True:
                     json.dump({"step": step, "vocab_size": vocab_size, "depth": args.depth, "val_bpb_macro": sum(held) / len(held),
                                "lang_bpb": lang_bpb, "bytes_consumed_rank0": _bytes, "total_batch_size": total_batch_size,
                                "bytes_consumed_global": _global_bytes.item(), "world_size": ddp_world_size,
-                               "tokens_per_byte": {l: lang_evaluator.tpb[(l, "heldout")] for l in lang_names}}, _f, indent=1)
+                               "tokens_per_byte": {l: lang_evaluator.tpb[(l, "heldout")] for l in lang_names},
+                               **({"input_bytes": input_bytes.item()} if input_bytes is not None else {})}, _f, indent=1)
                 os.replace(_tmp, os.path.join(checkpoint_dir, "eval_final.json"))
         else:
             val_loader = build_val_loader()
@@ -799,6 +809,7 @@ while True:
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
                     "total_training_time": total_training_time,
+                    **({"input_bytes": input_bytes.item()} if input_bytes is not None else {}),
                 },
             },
             rank=ddp_rank,
@@ -850,6 +861,8 @@ while True:
             # Distributed MuonAdamW averages gradients across ranks.
             loss = loss * (ddp_world_size / global_valid)
         else:
+            if input_bytes is not None:
+                input_bytes.add_(token_bytes[x].sum())
             loss = model(x, y)
             train_loss = loss.detach() # for logging
             loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
