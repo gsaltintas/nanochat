@@ -121,8 +121,10 @@ args = parser.parse_args()
 if args.count_input_bytes and (not args.mixture_manifest or args.mixture_single_pass or args.mono_tokenizers_dir):
     parser.error("--count-input-bytes needs the packed mixture loader and a shared tokenizer")
 if args.mixture_single_pass and (not args.mixture_manifest or args.stochastic_p != 0 or args.mono_tokenizers_dir
-                                 or args.fixed_steps or args.byte_budget_mb > 0 or args.doc_log_dir):
-    parser.error("--mixture-single-pass needs a canonical mixture with its full manifest byte budget")
+                                 or args.byte_budget_mb > 0 or args.doc_log_dir):
+    parser.error("--mixture-single-pass needs a canonical mixture and the original manifest pools")
+if args.mixture_single_pass and args.fixed_steps and (args.schedule_total_bytes or args.schedule_byte_offset):
+    parser.error("--mixture-single-pass with --fixed-steps needs a step-based schedule")
 if args.init_input_embeddings and args.init_weights:
     parser.error("--init-input-embeddings cannot be combined with --init-weights")
 if args.schedule_total_steps or args.schedule_step_offset:
@@ -696,7 +698,7 @@ def budget_report(state):
 while True:
     last_step = (byte_frac >= 1.0 or (not args.mixture_single_pass and step >= max_iterations)) if use_mixture else (step == num_iterations) # loop runs one extra time so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
-    if last_step and args.mixture_single_pass:
+    if last_step and args.mixture_single_pass and not args.fixed_steps:
         coverage = torch.tensor([[dataloader_state_dict["docs_consumed"][l], dataloader_state_dict["bytes_consumed"][l]]
                                  for l in lang_names], device=device)
         if ddp:
@@ -851,6 +853,8 @@ while True:
             dist.all_reduce(valid, op=dist.ReduceOp.SUM)
         global_valid = valid.item()
         if global_valid == 0:
+            if args.fixed_steps:
+                raise RuntimeError(f"Single-pass loader exhausted at step {step} before the {args.fixed_steps}-step budget")
             raise RuntimeError("Single-pass loader exhausted before reaching its byte budget")
         train_loss = torch.zeros((), device=device)
     for micro_step in range(grad_accum_steps):
