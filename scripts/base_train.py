@@ -13,9 +13,12 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+import time
+
+process_started = time.monotonic()
+
 import gc
 import json
-import time
 import math
 import argparse
 from dataclasses import asdict
@@ -666,6 +669,7 @@ else:
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
+profile_wall_offset = loop_state.get("profile_wall_seconds", 0.0) if resuming else 0.0
 input_bytes = None
 if args.count_input_bytes:
     initial_bytes = loop_state["input_bytes"] if resuming else 0
@@ -739,6 +743,12 @@ while True:
             with disable_fp8(model):
                 val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
+        if args.profile_updates and master_process:
+            elapsed = profile_wall_offset + time.monotonic() - process_started
+            print0("PROFILE_EVAL " + json.dumps(dict(
+                step=step, wall_seconds=elapsed, bpb=val_bpb,
+                rank0_utf8_bytes=sum(dataloader_state_dict["bytes_consumed"].values()) if use_mixture else None,
+                resume_from_step=args.resume_from_step)))
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         wandb_run.log({
@@ -811,6 +821,8 @@ while True:
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
                     "total_training_time": total_training_time,
+                    **({"profile_wall_seconds": profile_wall_offset + time.monotonic() - process_started}
+                       if args.profile_updates else {}),
                     **({"input_bytes": input_bytes.item()} if input_bytes is not None else {}),
                 },
             },
