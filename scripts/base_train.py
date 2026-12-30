@@ -76,6 +76,7 @@ parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR 
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 parser.add_argument("--auto-resume", action="store_true", help="on start, resume from the latest *complete* checkpoint in the checkpoint dir if there is one (for preemptible jobs that are restarted with the same command); also re-attaches to the same wandb run")
 parser.add_argument("--keep-checkpoints", type=int, default=1, help="after each complete checkpoint, delete older ones, keeping this many (0 = keep all)")
+parser.add_argument("--input-merge-tree", default="", help="JSON BPE children for training-only stochastic input embeddings")
 parser.add_argument("--hierarchical-head-layout", default="", help="JSON shortlist/tail row layout for the two-level output head")
 parser.add_argument("--profile-updates", action="store_true", help="record per-update time, UTF-8 bytes and peak GPU allocation")
 parser.add_argument("--count-input-bytes", action="store_true", help="count UTF-8 bytes in packed model inputs, excluding special tokens and lookahead")
@@ -248,6 +249,13 @@ if args.hierarchical_head_layout:
         raise ValueError("the hierarchical head does not support --fp8")
     head_order, head_sizes = read_layout(args.hierarchical_head_layout, vocab_size)
 
+input_tree = {}
+if args.input_merge_tree:
+    from nanochat.merge_embeddings import read_tree
+
+    bounds, candidates = read_tree(args.input_merge_tree, vocab_size)
+    input_tree = {"input_merge_bounds": bounds, "input_merge_ids": candidates}
+
 def build_model_meta(depth):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
@@ -261,6 +269,7 @@ def build_model_meta(depth):
         window_pattern=args.window_pattern,
         use_value_embeddings=not args.no_value_embeddings,
         hierarchical_head_sizes=head_sizes,
+        input_merge_candidates=input_tree["input_merge_ids"].numel() if input_tree else 0,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -273,6 +282,8 @@ model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
 model.init_weights() # 3) All tensors get initialized
+for name, tensor in input_tree.items():
+    getattr(model, name).copy_(tensor)
 if head_sizes:
     model.head_token_positions.copy_(head_order.argsort())
 
@@ -293,7 +304,8 @@ if not resuming and args.init_trunk and not args.init_weights:
     _trunk = torch.load(args.init_trunk, map_location=device)
     _current = model.state_dict()
     for _key in _current:
-        if _key not in ("transformer.wte.weight", "lm_head.weight") and not _key.startswith("value_embeds."):
+        if (_key not in ("transformer.wte.weight", "lm_head.weight")
+                and not _key.startswith("value_embeds.") and _key not in input_tree):
             _current[_key] = _trunk[_key]
     model.load_state_dict(_current, strict=True)
     del _trunk, _current
@@ -319,6 +331,9 @@ if resuming:
         if (tuple(saved_sizes) != head_sizes or saved_positions is None
                 or not torch.equal(saved_positions, model.head_token_positions)):
             raise ValueError("hierarchical head layout changed on resume")
+    for name in input_tree:
+        if name not in model_data or not torch.equal(model_data[name], getattr(model, name)):
+            raise ValueError("BPE input merge tree changed on resume")
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
 elif args.init_weights:
@@ -331,6 +346,8 @@ elif args.init_weights:
         _sd["lm_head.weight"] = pack_output_weight(_sd["lm_head.weight"], head_order,
                                                    head_sizes, model.lm_head.weight.size(0))
         _sd["head_token_positions"] = model.head_token_positions
+    for name in input_tree:
+        _sd[name] = getattr(model, name)
     model.load_state_dict(_sd, strict=True, assign=True)
     del _sd
 

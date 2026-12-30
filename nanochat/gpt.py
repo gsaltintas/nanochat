@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from nanochat.hierarchical_head import hierarchical_output
+from nanochat.merge_embeddings import merge_embedding
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.optim import MuonAdamW
 
@@ -40,6 +41,7 @@ class GPTConfig:
     window_pattern: str = "SSSL"
     use_value_embeddings: bool = True
     hierarchical_head_sizes: tuple[int, ...] = ()
+    input_merge_candidates: int = 0
 
 
 def norm(x):
@@ -180,6 +182,9 @@ class GPT(nn.Module):
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
+        if config.input_merge_candidates:
+            self.register_buffer("input_merge_bounds", torch.zeros(config.vocab_size, 3, dtype=torch.long))
+            self.register_buffer("input_merge_ids", torch.zeros(config.input_merge_candidates, dtype=torch.long))
         head_rows = padded_vocab_size
         if config.hierarchical_head_sizes:
             head_rows = ((config.vocab_size + len(config.hierarchical_head_sizes) - 1 + pad_vocab_size_to - 1)
@@ -483,7 +488,11 @@ class GPT(nn.Module):
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
 
         # Embed the tokens
-        x = self.transformer.wte(idx) # embed current token
+        if self.training and self.config.input_merge_candidates:
+            draws = torch.rand((*idx.shape, 3), device=idx.device)
+            x = merge_embedding(idx, self.transformer.wte, self.input_merge_bounds, self.input_merge_ids, draws)
+        else:
+            x = self.transformer.wte(idx)
         x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         x = norm(x)
 
