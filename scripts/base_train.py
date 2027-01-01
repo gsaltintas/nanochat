@@ -875,6 +875,9 @@ while True:
     if args.profile_updates and use_mixture:
         profile_bytes_before = sum(dataloader_state_dict["bytes_consumed"].values())
     t0 = time.time()
+    if args.input_merge_tree and args.mixture_single_pass:
+        # Couple sampled descendants to the update and rank across preemption.
+        torch.manual_seed(args.init_seed + step * ddp_world_size + ddp_rank)
     if args.mixture_single_pass:
         batches = [finite_loader.batch() for _ in range(grad_accum_steps)]
         valid = torch.tensor(sum(n for _, _, n in batches), device=device)
